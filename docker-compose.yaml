@@ -1,0 +1,180 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # MCP Servers
+  # ============================================
+  
+  google-drive-mcp:
+    build:
+      context: ./services/google-drive-mcp
+      dockerfile: Dockerfile
+    container_name: google-drive-mcp
+    ports:
+      - "8001:8001"
+    environment:
+      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS}
+      - GOOGLE_CREDENTIALS_JSON=${GOOGLE_CREDENTIALS_JSON:-}
+      - GOOGLE_FOLDER_ID=${GOOGLE_FOLDER_ID}
+    volumes:
+      # Mount credentials if they exist to avoid directory creation issues
+      - ./credentials:/app/credentials:ro
+    networks:
+      - mcp-network
+    restart: unless-stopped
+    healthcheck:
+      # Just check if the port is open/responding, uvicorn might 404 on /
+      test: ["CMD-SHELL", "curl -s http://localhost:8001/ > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  pinecone-mcp:
+    build:
+      context: ./services/pinecone-mcp
+      dockerfile: Dockerfile
+    container_name: pinecone-mcp
+    ports:
+      - "8002:8002"
+    environment:
+      - PINECONE_API_KEY=${PINECONE_API_KEY}
+      - PINECONE_INDEX=${PINECONE_INDEX:-rag-1}
+      - PINECONE_ENVIRONMENT=${PINECONE_ENVIRONMENT}
+    networks:
+      - mcp-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8002/ > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Ollama base service (official image)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - mcp-network
+    restart: unless-stopped
+    # environment:
+    #   - OLLAMA_KEEP_ALIVE=24h
+    # Uncomment below for GPU support (requires NVIDIA Docker runtime)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  ollama-embeddings-mcp:
+    build:
+      context: ./services/ollama-embeddings-mcp
+      dockerfile: Dockerfile
+    container_name: ollama-embeddings-mcp
+    ports:
+      - "8003:8003"
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-nomic-embed-text:latest}
+    networks:
+      - mcp-network
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8003/ > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ============================================
+  # Orchestration Services
+  # ============================================
+
+  ingest-worker:
+    build:
+      context: ./services/ingest-worker
+      dockerfile: Dockerfile
+    container_name: ingest-worker
+    environment:
+      - GDRIVE_MCP_URL=http://google-drive-mcp:8001
+      - PINECONE_MCP_URL=http://pinecone-mcp:8002
+      - OLLAMA_MCP_URL=http://ollama-embeddings-mcp:8003
+      - POLL_INTERVAL=${POLL_INTERVAL:-60}
+      - CHUNK_SIZE=${CHUNK_SIZE:-1000}
+      - CHUNK_OVERLAP=${CHUNK_OVERLAP:-200}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/service-account.json
+    volumes:
+      - ingest-data:/app/data
+      - ./credentials:/app/credentials:ro
+    networks:
+      - mcp-network
+    depends_on:
+      google-drive-mcp:
+        condition: service_healthy
+      pinecone-mcp:
+        condition: service_healthy
+      ollama-embeddings-mcp:
+        condition: service_healthy
+    restart: unless-stopped
+
+  agent-orchestrator:
+    build:
+      context: ./services/agent-orchestrator
+      dockerfile: Dockerfile
+    container_name: agent-orchestrator
+    ports:
+      - "8000:8000"
+    environment:
+      - PINECONE_MCP_URL=http://pinecone-mcp:8002
+      - OLLAMA_MCP_URL=http://ollama-embeddings-mcp:8003
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
+    networks:
+      - mcp-network
+    depends_on:
+      pinecone-mcp:
+        condition: service_healthy
+      ollama-embeddings-mcp:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8000/health > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+# ============================================
+# Networks
+# ============================================
+
+networks:
+  mcp-network:
+    driver: bridge
+    name: mcp-network
+
+# ============================================
+# Volumes
+# ============================================
+
+volumes:
+  ollama-data:
+    name: ollama-data
+  ingest-data:
+    name: ingest-data

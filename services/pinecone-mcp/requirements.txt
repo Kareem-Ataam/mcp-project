@@ -1,0 +1,5 @@
+fastmcp>=0.1.0
+pinecone
+pydantic>=2.5.0
+uvicorn>=0.27.0
+httpx>=0.26.0
